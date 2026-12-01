@@ -1,0 +1,17 @@
+{
+  "name": "ugc-asset-search",
+  "displayName": "千星奇域素材搜索",
+  "version": "0.4.0",
+  "description": "千星奇域音效、特效与背景音乐的一体化本地检索与内联试听插件（自动同步云端目录并在聊天栏直接展示可试听卡片）。",
+  "author": {
+    "name": "xiaomoL444",
+    "url": "https://github.com/xiaomoL444"
+  },
+  "homepage": "https://tool.xiaomol444.xyz/AISearch",
+  "repository": "https://github.com/xiaomoL444/ugc-asset-search-antigravity-plugin",
+  "suggestedPrompts": [
+    "帮我找几个适合按键提示的清脆 UI 音效",
+    "找一些带火焰爆炸声的战斗特效",
+    "推荐几首适合主城日常的轻松背景音乐"
+  ]
+}

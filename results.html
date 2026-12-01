@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>千星奇域素材搜索</title>
+<style>
+/* RESULTS_STYLE */
+html:fullscreen,
+html:fullscreen body,
+#ugc-card-app[data-ugc-fallback-fullscreen="1"] {
+  background: #fff;
+}
+html:fullscreen body {
+  min-height: 100vh;
+}
+#ugc-card-app[data-ugc-fallback-fullscreen="1"] {
+  display: flex;
+  flex-direction: column;
+  padding: 12px clamp(14px, 2vw, 24px);
+  overflow: hidden;
+}
+#ugc-card-app[data-ugc-fallback-fullscreen="1"] .resource-results {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+#ugc-card-app[data-ugc-fallback-fullscreen="1"] .results-toolbar {
+  flex: 0 0 auto;
+  margin: 0 0 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #e5edf7;
+  background: #fff;
+}
+#ugc-card-app[data-ugc-fallback-fullscreen="1"] .result-grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: 660px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px 6px 8px 2px;
+}
+html:fullscreen #ugc-card-app[data-ugc-fallback-fullscreen="1"] {
+  height: 100vh;
+  padding: max(16px, var(--ugc-safe-top, 0px)) clamp(16px, 2vw, 32px) max(16px, var(--ugc-safe-bottom, 0px));
+}
+html:fullscreen #ugc-card-app[data-ugc-fallback-fullscreen="1"] .result-grid {
+  max-height: none;
+}
+</style>
+<main id="ugc-card-app" class="ai-search-workspace"></main>
+<script>
+(() => {
+  const rawAdd = window.addEventListener.bind(window);
+  const messageListeners = [];
+  let fallbackEnabled = false;
+  let currentMode = 'inline';
+  let enteredNativeFullscreen = false;
+
+  function withFallbackModes(ctx) {
+    const base = ctx && typeof ctx === 'object' ? ctx : {};
+    return { ...base, displayMode: currentMode, availableDisplayModes: ['inline', 'fullscreen'] };
+  }
+
+  function normalizeEvent(event) {
+    if (event.source !== window.parent || !event.data || typeof event.data !== 'object') return event;
+    const data = event.data;
+    if (data.id === 'ugc-results-init' && data.result) {
+      const hc = data.result.hostContext;
+      const modes = hc?.availableDisplayModes;
+      fallbackEnabled = !(Array.isArray(modes) && modes.includes('fullscreen'));
+      if (!fallbackEnabled) return event;
+      currentMode = hc?.displayMode === 'fullscreen' ? 'fullscreen' : 'inline';
+      return {
+        source: event.source,
+        data: {
+          ...data,
+          result: {
+            ...data.result,
+            hostContext: withFallbackModes(hc),
+          },
+        },
+      };
+    }
+    if (fallbackEnabled && data.method === 'ui/notifications/host-context-changed' && data.params) {
+      return {
+        source: event.source,
+        data: {
+          ...data,
+          params: withFallbackModes(data.params),
+        },
+      };
+    }
+    return event;
+  }
+
+  window.addEventListener = function(type, listener, options) {
+    if (type === 'message' && typeof listener === 'function') {
+      messageListeners.push(listener);
+      return rawAdd('message', (event) => listener(normalizeEvent(event)), options);
+    }
+    return rawAdd(type, listener, options);
+  };
+
+  function emitHostMode(mode) {
+    currentMode = mode;
+    const appEl = document.getElementById('ugc-card-app');
+    if (appEl) {
+      if (mode === 'fullscreen') appEl.dataset.ugcFallbackFullscreen = '1';
+      else delete appEl.dataset.ugcFallbackFullscreen;
+    }
+    const synthetic = {
+      source: window.parent,
+      data: {
+        jsonrpc: '2.0',
+        method: 'ui/notifications/host-context-changed',
+        params: { displayMode: mode, availableDisplayModes: ['inline', 'fullscreen'] },
+      },
+    };
+    for (const fn of messageListeners) fn(synthetic);
+  }
+
+  document.addEventListener('click', (event) => {
+    if (!fallbackEnabled) return;
+    const btn = event.target?.closest?.('.display-mode-button');
+    if (!btn) return;
+    event.preventDefault();
+    event.stopPropagation();
+
+    const nextMode = currentMode === 'fullscreen' ? 'inline' : 'fullscreen';
+    if (nextMode === 'fullscreen') {
+      enteredNativeFullscreen = false;
+      emitHostMode('fullscreen');
+      const root = document.documentElement;
+      if (typeof root.requestFullscreen === 'function') {
+        Promise.resolve(root.requestFullscreen())
+          .then(() => {
+            if (document.fullscreenElement) enteredNativeFullscreen = true;
+          })
+          .catch(() => {});
+      }
+    } else {
+      enteredNativeFullscreen = false;
+      if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
+        Promise.resolve(document.exitFullscreen()).catch(() => {});
+      }
+      emitHostMode('inline');
+    }
+  }, true);
+
+  document.addEventListener('fullscreenchange', () => {
+    if (!fallbackEnabled) return;
+    if (document.fullscreenElement) {
+      enteredNativeFullscreen = true;
+    } else if (enteredNativeFullscreen && currentMode === 'fullscreen') {
+      enteredNativeFullscreen = false;
+      emitHostMode('inline');
+    }
+  });
+})();
+</script>
+<script>/* RESULTS_SCRIPT */</script>
+</html>

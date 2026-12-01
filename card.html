@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>千星奇域音效试听</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.45 system-ui, sans-serif; }
+  body { margin: 0; color: CanvasText; }
+  article {
+    padding: 14px 16px;
+    border: 1px solid color-mix(in srgb, CanvasText 18%, transparent);
+    border-radius: 12px;
+    background: Canvas;
+  }
+  h1 { margin: 4px 0 10px; font-size: 16px; overflow-wrap: anywhere; }
+  .caption, output { color: color-mix(in srgb, CanvasText 75%, Canvas); }
+  audio { display: block; width: 100%; }
+  output { display: block; margin-top: 8px; font-variant-numeric: tabular-nums; }
+</style>
+<article>
+  <div class="caption">音效 <code>sound:50419</code></div>
+  <h1 id="asset-title">场景物件_碰撞反馈_金属_02</h1>
+  <audio id="player" aria-labelledby="asset-title" controls preload="none" src="AUDIO_URL_PLACEHOLDER"></audio>
+  <output id="playback" role="status">等待播放</output>
+</article>
+<script>
+  const player = document.getElementById('player');
+  const playback = document.getElementById('playback');
+  const seconds = () => player.currentTime.toFixed(2) + ' 秒';
+  player.addEventListener('playing', () => { playback.textContent = '正在播放 · ' + seconds(); });
+  player.addEventListener('timeupdate', () => {
+    if (!player.paused) playback.textContent = '正在播放 · ' + seconds();
+  });
+  player.addEventListener('pause', () => {
+    if (!player.ended) playback.textContent = '已暂停 · ' + seconds();
+  });
+  player.addEventListener('ended', () => { playback.textContent = '试听完成 · ' + seconds(); });
+  player.addEventListener('error', () => {
+    playback.textContent = '音频加载失败 · 媒体错误 ' + (player.error?.code ?? '?');
+  });
+
+  if (window.parent !== window) {
+    const requestId = 'ugc-asset-search-init';
+    const send = (message) => window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+    window.addEventListener('message', function initialize(event) {
+      if (event.source !== window.parent || event.data?.id !== requestId || !event.data?.result) return;
+      window.removeEventListener('message', initialize);
+      send({ method: 'ui/notifications/initialized', params: {} });
+      const reportSize = () => send({
+        method: 'ui/notifications/size-changed',
+        params: { width: document.body.scrollWidth, height: document.body.scrollHeight },
+      });
+      new ResizeObserver(reportSize).observe(document.body);
+    });
+    send({
+      id: requestId,
+      method: 'ui/initialize',
+      params: {
+        protocolVersion: '2026-01-26',
+        appInfo: { name: 'ugc-asset-search', version: '0.4.0' },
+        appCapabilities: { availableDisplayModes: ['inline'] },
+      },
+    });
+  }
+</script>
+</html>
