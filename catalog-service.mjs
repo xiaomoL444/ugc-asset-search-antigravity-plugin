@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import { createCatalogSync, saveCache } from './runtime/catalog-sync.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { detectSystemLanguage, resolveLocale } from './locale.mjs';
@@ -8,44 +8,15 @@ import { detectSystemLanguage, resolveLocale } from './locale.mjs';
 const oss = 'https://oss.xiaomol444.xyz/ugc-tool-data';
 const playerSite = 'https://tool.xiaomol444.xyz';
 const checkInterval = 5 * 60_000;
-const cacheSchema = 1;
 const mediaSchema = 2;
 const maxGuidanceBytes = 65_536;
 const runtime = new URL('./runtime/', import.meta.url);
-const { createAssetCatalogLoader } = await import(new URL('asset-catalog-loader.mjs', runtime));
 const { getAssetDetails, getCatalogInfo, searchAssets } = await import(new URL('asset-search.mjs', runtime));
 
-let memorySnapshot = null;
-let memoryGuidance = null;
 let inflightLoad = null;
 
 function defaultCacheDir() {
   return process.env.UGC_CATALOG_CACHE_DIR || join(homedir(), '.cache', 'ugc-asset-search-v1');
-}
-
-async function readCloudJson(path, maxBytes) {
-  const response = await fetch(`${oss}/${path}`, {
-    cache: 'no-store',
-    redirect: 'error',
-    signal: AbortSignal.timeout(25_000),
-  });
-  if (!response.ok) throw new Error(`${path} returned HTTP ${response.status}`);
-  let bytes = 0;
-  const chunks = [];
-  for await (const chunk of response.body) {
-    bytes += chunk.byteLength;
-    if (bytes > maxBytes) throw new Error(`${path} exceeds the metadata size limit`);
-    chunks.push(chunk);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/u, ''));
-}
-
-async function releaseMarker() {
-  const marker = await readCloudJson(`AISearch/index.json?_t=${Date.now()}`, 65_536);
-  if (typeof marker?.data !== 'string' || !marker.data.trim() || marker.data.length > 256) {
-    throw new Error('Invalid AISearch release marker');
-  }
-  return marker.data.trim();
 }
 
 function mediaPath(value, extensions) {
@@ -56,11 +27,7 @@ function mediaPath(value, extensions) {
   return segments.map(encodeURIComponent).join('/');
 }
 
-async function loadPreviewMetadata() {
-  const [effects, music] = await Promise.all([
-    readCloudJson('EffectPlayer/data.json', 12_000_000),
-    readCloudJson('BgmPlayer/data.json', 4_000_000),
-  ]);
+function previewMetadata(effects, music) {
   const effectRows = effects?.effectData;
   const songs = music?.data ?? music?.musicData;
   if (!effectRows || typeof effectRows !== 'object' || Array.isArray(effectRows) || !Array.isArray(songs)) {
@@ -91,90 +58,10 @@ async function loadPreviewMetadata() {
   return { schema: mediaSchema, effect, bgm };
 }
 
-async function loadCloudCatalog() {
-  const env = { ASSET_FEATURES_BASE_URL: oss };
-  const options = { indexDriven: true, timeoutMs: 30_000 };
-  try {
-    return await createAssetCatalogLoader(options).read(env);
-  } catch (error) {
-    if (error.code !== 'ASSET_FEATURES_INVALID') throw error;
-    const builder = new URL('build-ai-asset-catalog.cjs', runtime);
-    if (!existsSync(builder)) throw error;
-    const { buildIdentityCatalog, readSnapshots } = (await import(builder)).default;
-    const identities = buildIdentityCatalog(await readSnapshots(oss));
-    return createAssetCatalogLoader({ ...options, identities }).read(env);
-  }
-}
-
-async function readCache(file) {
-  try {
-    const modified = (await stat(file)).mtimeMs;
-    const snapshot = JSON.parse(await readFile(file, 'utf8'));
-    if (snapshot.schema === cacheSchema && snapshot.release && snapshot.catalog?.assets?.length
-        && snapshot.media?.effect && snapshot.media?.bgm) {
-      return { snapshot, modified };
-    }
-  } catch (error) {
-    if (!(error instanceof SyntaxError) && error.code !== 'ENOENT') throw error;
-  }
-  return null;
-}
-
-async function saveCache(directory, file, snapshot) {
-  await mkdir(directory, { recursive: true });
-  const pending = join(directory, `${randomUUID()}.tmp`);
-  try {
-    await writeFile(pending, JSON.stringify(snapshot), { flag: 'wx' });
-    await rename(pending, file);
-  } finally {
-    await rm(pending, { force: true });
-  }
-}
-
-async function loadSnapshot(directory, { offline, force }) {
-  const file = join(directory, 'catalog.json');
-  if (offline && memorySnapshot) return { ...memorySnapshot, status: 'offline' };
-  const cached = await readCache(file);
-  if (offline) {
-    if (!cached) throw new Error('Local catalog cache is missing. Run prepare_catalog with network access first.');
-    memorySnapshot = cached.snapshot;
-    return { ...cached.snapshot, status: 'offline' };
-  }
-  const currentMedia = cached?.snapshot.media.schema === mediaSchema;
-  if (!force && currentMedia && Date.now() - cached.modified < checkInterval) {
-    memorySnapshot = cached.snapshot;
-    return { ...cached.snapshot, status: 'cached' };
-  }
-  try {
-    const release = await releaseMarker();
-    if (release === cached?.snapshot.release) {
-      if (!currentMedia) {
-        const media = await loadPreviewMetadata();
-        if (await releaseMarker() !== release) throw new Error('The cloud catalog changed during sync. Try again.');
-        const next = { ...cached.snapshot, media };
-        await saveCache(directory, file, next);
-        memorySnapshot = next;
-        return { ...next, status: 'synced' };
-      }
-      const checked = new Date();
-      await utimes(file, checked, checked);
-      memorySnapshot = cached.snapshot;
-      return { ...cached.snapshot, status: 'current' };
-    }
-    const [snapshot, media] = await Promise.all([loadCloudCatalog(), loadPreviewMetadata()]);
-    if (snapshot.featureSync.markerVersion !== release || await releaseMarker() !== release) {
-      throw new Error('The cloud catalog changed during sync. Try again.');
-    }
-    const next = { schema: cacheSchema, release, catalog: snapshot.catalog, media };
-    await saveCache(directory, file, next);
-    memorySnapshot = next;
-    return { ...next, status: 'synced' };
-  } catch (error) {
-    if (!cached) throw new Error(`Initial cloud sync failed: ${error.message}`, { cause: error });
-    memorySnapshot = cached.snapshot;
-    return { ...cached.snapshot, status: 'stale', syncError: error.message };
-  }
-}
+const syncSnapshot = createCatalogSync({
+  oss, runtime, builder: new URL('build-ai-asset-catalog.cjs', runtime),
+  preview: previewMetadata, mediaSchema, checkInterval,
+});
 
 function extractSearchGuidance(source) {
   return source
@@ -216,10 +103,9 @@ async function ensureCatalog({ offline = false, force = false, withGuidance = fa
   const run = async () => {
     const directory = defaultCacheDir();
     const [snapshot, guidance] = await Promise.all([
-      loadSnapshot(directory, { offline, force }),
-      withGuidance ? loadGuidance(directory, { offline, force }) : Promise.resolve(memoryGuidance),
+      syncSnapshot(directory, { offline, force }),
+      withGuidance ? loadGuidance(directory, { offline, force }) : undefined,
     ]);
-    if (withGuidance) memoryGuidance = guidance;
     return { snapshot, guidance };
   };
   if (inflightLoad) {
@@ -265,7 +151,45 @@ function createSearchEnv(snapshot) {
   return { ASSET_SEARCH_CATALOG: snapshot.catalog, RETRIEVAL_MODE: 'keyword' };
 }
 
+// Never use the last turn's snapshot as evidence. This path cannot load
+// guidance, fetch a release marker, or write a cache, even on first use.
+export async function getAssetCacheStatus(input = {}) {
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(k => k !== 'giVersion')
+    || (input.giVersion !== undefined && (typeof input.giVersion !== 'string' || !/^\d+(?:\.\d+)+$/u.test(input.giVersion)))) {
+    throw { code: -32602, message: 'Expected an optional giVersion such as "7.3"' };
+  }
+  const { giVersion } = input;
+  const directory = defaultCacheDir();
+  const base = { offline: true, ...(giVersion ? { giVersion } : {}) };
+  let snapshot;
+  try {
+    snapshot = await syncSnapshot(directory, { offline: true, force: false });
+  } catch (error) {
+    try {
+      await stat(join(directory, 'catalog.json'));
+    } catch (failure) {
+      return { ...base, cacheStatus: failure.code === 'ENOENT' ? 'missing' : 'unavailable' };
+    }
+    return { ...base, cacheStatus: error.code ? 'unavailable' : 'invalid' };
+  }
+  const { catalog, release } = snapshot;
+  const matches = giVersion ? catalog.assets.filter(asset => asset.giVersion === giVersion) : catalog.assets;
+  const probe = matches[0] ?? catalog.assets[0];
+  const env = createSearchEnv(snapshot);
+  try {
+    const { count, indexVersion } = getCatalogInfo(env);
+    const { candidates } = await searchAssets({ scope: probe.kind, query: probe.resourceId, limit: 1 }, env);
+    if (candidates[0]?.resourceId !== probe.resourceId) return { ...base, cacheStatus: 'unavailable' };
+    return { ...base, cacheStatus: 'ready', release, indexVersion, assetCount: count,
+      ...(giVersion ? { matchingCount: matches.length } : {}),
+      ...(matches.length ? { verifiedId: probe.resourceId } : {}) };
+  } catch {
+    return { ...base, cacheStatus: 'unavailable' };
+  }
+}
+
 export async function prepareCatalog({ forceSync = false, offline = false } = {}) {
+  if (forceSync && offline) throw { code: -32602, message: 'Cannot force a sync while offline.' };
   const { snapshot, guidance } = await ensureCatalog({ offline, force: forceSync, withGuidance: true });
   const env = createSearchEnv(snapshot);
   const { source, ...guidanceMetadata } = guidance ?? {};
@@ -284,21 +208,23 @@ export async function prepareCatalog({ forceSync = false, offline = false } = {}
 }
 
 export async function searchCatalog(input) {
-  const offline = input?.offline === true;
-  const { snapshot } = await ensureCatalog({ offline: offline || Boolean(memorySnapshot), force: false, withGuidance: false });
-  const env = createSearchEnv(snapshot);
   const batch = Array.isArray(input?.queries);
   const queries = batch ? input.queries : [input];
-  if (!queries.length || queries.length > 8) {
-    throw { code: -32602, message: 'Pass one to eight queries' };
+  if (!queries.length) {
+    throw { code: -32602, message: 'Pass at least one query' };
   }
+  const offline = input?.offline === true || queries.some(query => query?.offline === true);
+  const { snapshot } = await ensureCatalog({ offline });
+  const env = createSearchEnv(snapshot);
   const results = await Promise.all(queries.map(async (query) => {
     if (!query || typeof query !== 'object' || Array.isArray(query)) {
       throw { code: -32602, message: 'Expected a query object' };
     }
     const { offline: _o, ...searchQuery } = query;
     const locale = resolveLocale(searchQuery.locale ?? input?.locale);
-    const { candidates, ...result } = await searchAssets({ ...searchQuery, locale }, env);
+    // Older tool descriptions exposed "name". The runtime uses the query for titles.
+    if (searchQuery.searchType === 'name') searchQuery.searchType = 'both';
+    const { candidates, ...result } = await searchAssets({ includeEffectAudio: false, ...searchQuery, locale }, env);
     return { ...result, locale, items: candidates.map(asset => previewLinks(asset, snapshot.media)) };
   }));
   return {
@@ -310,7 +236,7 @@ export async function searchCatalog(input) {
 }
 
 export async function getDetails(input) {
-  const { snapshot } = await ensureCatalog({ offline: Boolean(memorySnapshot), force: false, withGuidance: false });
+  const { snapshot } = await ensureCatalog({ offline: true });
   const env = createSearchEnv(snapshot);
   const locale = resolveLocale(input?.locale);
   const { assets, missingIds } = getAssetDetails({ ids: input?.ids, locale }, undefined, env);
@@ -324,7 +250,7 @@ export async function getDetails(input) {
 }
 
 export async function getCardItems(input) {
-  const { snapshot } = await ensureCatalog({ offline: Boolean(memorySnapshot), force: false, withGuidance: false });
+  const { snapshot } = await ensureCatalog({ offline: true });
   const env = createSearchEnv(snapshot);
   const locale = resolveLocale(input?.locale);
   const items = [];
@@ -352,12 +278,12 @@ export async function getCardItems(input) {
       href: asset.href,
       media: asset.media,
       summary: effectAudio ? asset.audioShortDescription : asset.shortDescription,
-      description: (effectAudio ? asset.audioDescription : asset.description).slice(0, 650),
-      keywords: (effectAudio ? asset.audioKeywords : asset.keywords).slice(0, 8),
-      suggestedUses: (effectAudio ? asset.audioSuggestedUses : asset.suggestedUses).slice(0, 6),
+      description: effectAudio ? asset.audioDescription : asset.description,
+      keywords: effectAudio ? asset.audioKeywords : asset.keywords,
+      suggestedUses: effectAudio ? asset.audioSuggestedUses : asset.suggestedUses,
       ...(effectAudio ? { audioMatch: true } : {}),
       ...(matchType === 'suggestion' ? { matchType } : {}),
-      ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim().slice(0, 300) } : {}),
+      ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
     });
   }
   return { items, missingIds, locale };

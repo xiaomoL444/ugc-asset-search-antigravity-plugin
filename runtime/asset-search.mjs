@@ -1,4 +1,4 @@
-import defaultCatalog from './generated/asset-identities.json' with { type: 'json' };
+import { usableShards } from './catalog-sync.mjs';
 
 const LOCALES = ['zh-CN', 'zh-TW', 'en-US', 'ja-JP', 'ru-RU'];
 const SHORT_LOCALES = { zh: 'zh-CN', en: 'en-US', ja: 'ja-JP', ru: 'ru-RU' };
@@ -32,7 +32,6 @@ export class AssetSearchError extends Error {
 const fail = (code, message, status) => { throw new AssetSearchError(code, message, status); };
 const isObject = value => !!value && typeof value === 'object' && !Array.isArray(value);
 const own = (obj, key) => Object.hasOwn(obj, key);
-const clip = (text, max) => [...String(text || '')].slice(0, max).join('');
 const unique = list => [...new Set(list)];
 export function normalizeAssetText(value) {
   let result = value.normalize('NFKC').toLowerCase().replace(/[_\-]/g, ' ');
@@ -52,7 +51,7 @@ function tokenize(value, query = false) {
       if (chars.length === 1) result.push(word);
     } else result.push(word);
   }
-  return query ? unique(result).slice(0, 100) : result;
+  return query ? unique(result) : result;
 }
 function localeOf(value) {
   const locale = value ?? 'zh-CN';
@@ -63,34 +62,34 @@ function localeOf(value) {
 }
 function listOfTerms(value, key) {
   if (value == null) return [];
-  if (!Array.isArray(value) || value.length > 12 || value.some(item => typeof item !== 'string' || !item.trim() || item.length > 80)) fail('INVALID_FILTER', `Invalid ${key}`);
+  if (!Array.isArray(value) || value.some(item => typeof item !== 'string' || !item.trim())) fail('INVALID_FILTER', `Invalid ${key}`);
   return unique(value.map(item => item.trim()));
 }
 export function validateSearchInput(raw) {
   if (!isObject(raw)) fail('INVALID_SEARCH', 'Search must be an object');
   const allowed = ['query', 'locale', 'scope', 'matchOn', 'includeEffectAudio', 'limit', 'cursor', 'filters', 'searchType', 'previousIds', 'previousQuery', 'excludeIds'];
   if (Object.keys(raw).some(key => !allowed.includes(key))) fail('INVALID_SEARCH', 'Unknown search field');
-  if (typeof raw.query !== 'string' || raw.query.length > 2000 || !raw.query.trim()) fail('INVALID_QUERY', 'Query must contain 1–2000 characters');
+  if (typeof raw.query !== 'string' || !raw.query.trim()) fail('INVALID_QUERY', 'Query must be a non-empty string');
   const scope = raw.scope ?? 'all';
   if (!SCOPES.includes(scope)) fail('INVALID_SCOPE', 'Unsupported scope');
   const matchOn = raw.matchOn === undefined ? 'any' : raw.matchOn;
   if (!['any', 'visual', 'audio'].includes(matchOn)) fail('INVALID_MATCH_ON', 'Match on any, visual or audio evidence');
   const searchType = raw.searchType ?? 'both';
   if (!['feature', 'suggestion', 'both'].includes(searchType)) fail('INVALID_SEARCH_TYPE', 'Unsupported search type');
-  const limit = raw.limit ?? 10;
-  if (!Number.isInteger(limit) || limit < 1 || limit > 50) fail('INVALID_LIMIT', 'Limit must be 1–50');
+  const limit = raw.limit ?? 15;
+  if (!Number.isSafeInteger(limit) || limit < 1) fail('INVALID_LIMIT', 'Limit must be a positive safe integer');
   if (raw.includeEffectAudio != null && typeof raw.includeEffectAudio !== 'boolean') fail('INVALID_SEARCH', 'includeEffectAudio must be boolean');
   if (raw.cursor != null && (typeof raw.cursor !== 'string' || raw.cursor.length > 500)) fail('INVALID_CURSOR', 'Invalid cursor');
-  if (raw.previousQuery != null && (typeof raw.previousQuery !== 'string' || raw.previousQuery.length > 2000)) fail('INVALID_QUERY', 'Invalid previous query');
+  if (raw.previousQuery != null && typeof raw.previousQuery !== 'string') fail('INVALID_QUERY', 'Invalid previous query');
   const previousIds = raw.previousIds ?? [];
-  if (!Array.isArray(previousIds) || previousIds.length > 50 || previousIds.some(id => typeof id !== 'string' || !ID.test(id))) fail('INVALID_IDS', 'Invalid previous resource IDs');
+  if (!Array.isArray(previousIds) || previousIds.some(id => typeof id !== 'string' || !ID.test(id))) fail('INVALID_IDS', 'Invalid previous resource IDs');
   const excludeIds = raw.excludeIds ?? [];
-  if (!Array.isArray(excludeIds) || excludeIds.length > 50 || excludeIds.some(id => typeof id !== 'string' || !ID.test(id))) fail('INVALID_IDS', 'Exclude at most 50 valid resource IDs');
+  if (!Array.isArray(excludeIds) || excludeIds.some(id => typeof id !== 'string' || !ID.test(id))) fail('INVALID_IDS', 'Invalid excluded resource IDs');
   const inputFilters = raw.filters ?? {};
   if (!isObject(inputFilters) || Object.keys(inputFilters).some(key => !['minDuration', 'maxDuration', 'hasAudio', 'isLoop', 'includeTerms', 'excludeTerms'].includes(key))) fail('INVALID_FILTER', 'Unknown filter');
   const filters = { includeTerms: listOfTerms(inputFilters.includeTerms, 'includeTerms'), excludeTerms: listOfTerms(inputFilters.excludeTerms, 'excludeTerms') };
   for (const key of ['minDuration', 'maxDuration']) if (inputFilters[key] != null) {
-    if (typeof inputFilters[key] !== 'number' || !Number.isFinite(inputFilters[key]) || inputFilters[key] < 0 || inputFilters[key] > 86400) fail('INVALID_FILTER', `Invalid ${key}`);
+    if (typeof inputFilters[key] !== 'number' || !Number.isFinite(inputFilters[key]) || inputFilters[key] < 0) fail('INVALID_FILTER', `Invalid ${key}`);
     filters[key] = inputFilters[key];
   }
   if (filters.minDuration != null && filters.maxDuration != null && filters.minDuration > filters.maxDuration) fail('INVALID_FILTER', 'Duration interval is reversed');
@@ -102,7 +101,7 @@ export function validateSearchInput(raw) {
     limit, cursor: raw.cursor || null, filters, searchType, previousIds: unique(previousIds), previousQuery: raw.previousQuery?.trim() || '', excludeIds: unique(excludeIds).sort() };
 }
 function baseStateFor(env = {}) {
-  const catalog = env.ASSET_SEARCH_CATALOG || defaultCatalog;
+  const catalog = env.ASSET_SEARCH_CATALOG;
   if (!isObject(catalog) || !Array.isArray(catalog.assets) || typeof catalog.indexVersion !== 'string') fail('CATALOG_UNAVAILABLE', 'Asset catalog is unavailable', 503);
   if (catalogs.has(catalog)) return catalogs.get(catalog);
   const byId = new Map();
@@ -146,7 +145,7 @@ export function compileLexicalIndex(catalog) {
 function stateFor(env = {}) {
   const state = baseStateFor(env); if (state.docs) return state;
   const lexical = state.catalog.lexical || compileLexicalIndex(state.catalog);
-  const shards = lexical.format === 'sharded-uint32-base64-v1' ? lexical.shards : [{ lexical }];
+  const shards = usableShards(lexical);
   if (!Array.isArray(shards) || !shards.length) fail('CATALOG_INVALID', 'Unsupported lexical index', 503);
   state.docs = []; state.shards = []; state.normalizedDocs = new Map();
   let totalLength = 0, activeDocCount = 0;
@@ -216,12 +215,12 @@ function detailFor(asset, locale) {
   const audioDesc = localValue(asset.audio?.description, locale);
   const audioFull = localValue(asset.audio?.detailedDescription, locale);
   return { resourceId: asset.resourceId, id: asset.id, kind: asset.kind, title: name.value, titleLocale: name.locale, href: hrefFor(asset),
-    description: clip([desc.value, full.value].filter(Boolean).join('\n'), 1900), shortDescription: clip(desc.value || full.value, 220),
-    fullDescription: clip(full.value, 1500), descriptionLocale: desc.locale || full.locale,
-    keywords: localValue(asset.keywords, locale, []).value.slice(0, 16), suggestedUses: localValue(asset.suggestedUses, locale, []).value.slice(0, 10),
-    audioDescription: clip([audioDesc.value, audioFull.value].filter(Boolean).join('\n'), 1900), audioShortDescription: clip(audioDesc.value || audioFull.value, 220),
-    audioDescriptionLocale: audioDesc.locale || audioFull.locale, audioKeywords: localValue(asset.audio?.keywords, locale, []).value.slice(0, 16),
-    audioSuggestedUses: localValue(asset.audio?.suggestedUses, locale, []).value.slice(0, 10), hasAudio: asset.hasAudio === true,
+    description: [desc.value, full.value].filter(Boolean).join('\n'), shortDescription: desc.value || full.value,
+    fullDescription: full.value, descriptionLocale: desc.locale || full.locale,
+    keywords: localValue(asset.keywords, locale, []).value, suggestedUses: localValue(asset.suggestedUses, locale, []).value,
+    audioDescription: [audioDesc.value, audioFull.value].filter(Boolean).join('\n'), audioShortDescription: audioDesc.value || audioFull.value,
+    audioDescriptionLocale: audioDesc.locale || audioFull.locale, audioKeywords: localValue(asset.audio?.keywords, locale, []).value,
+    audioSuggestedUses: localValue(asset.audio?.suggestedUses, locale, []).value, hasAudio: asset.hasAudio === true,
     ...(asset.duration != null ? { duration: asset.duration } : {}), ...(asset.isLoop != null ? { isLoop: asset.isLoop } : {}),
     ...(asset.category ? { category: asset.category } : {}), ...(asset.giVersion ? { giVersion: asset.giVersion } : {}) };
 }
@@ -229,13 +228,10 @@ export function getAssetDetails(idsOrInput, locale = 'zh-CN', env = {}) {
   let ids = idsOrInput;
   if (isObject(idsOrInput)) { ids = idsOrInput.ids; locale = idsOrInput.locale ?? locale; }
   const selectedLocale = localeOf(locale), state = baseStateFor(env);
-  if (!Array.isArray(ids) || ids.length > 10 || ids.some(id => typeof id !== 'string' || !ID.test(id))) fail('INVALID_IDS', 'Details require at most 10 resource IDs');
+  if (!Array.isArray(ids) || ids.some(id => typeof id !== 'string' || !ID.test(id))) fail('INVALID_IDS', 'Details require an array of valid resource IDs');
   const assets = [], missingIds = [];
   for (const id of unique(ids)) { const asset = state.byId.get(id); if (asset) assets.push(detailFor(asset, selectedLocale)); else missingIds.push(id); }
-  const result = { indexVersion: state.catalog.indexVersion, assets, missingIds };
-  // Avoid silently deleting requested evidence when the details response is too large.
-  if (encoder.encode(JSON.stringify(result)).length > 30_000) fail('DETAILS_TOO_LARGE', 'Request fewer asset details', 413);
-  return result;
+  return { indexVersion: state.catalog.indexVersion, assets, missingIds };
 }
 function effectiveScope(input, state) {
   if (input.scope !== 'all') return input.scope;
@@ -260,7 +256,7 @@ function effectiveScope(input, state) {
 function allowedDoc(doc, input, scope) {
   const { asset, facet } = doc;
   if (doc.disabled) return false;
-  if (input.excludeIds.includes(asset.resourceId)) return false;
+  if (input.excluded.has(asset.resourceId)) return false;
   const audioMatch = facet === 'audio' || facet === 'audioSuggestion';
   const suggestion = facet === 'suggestion' || facet === 'audioSuggestion';
   if (input.matchOn === 'visual' && (asset.kind !== 'effect' || audioMatch)) return false;
@@ -286,7 +282,7 @@ function allowedDoc(doc, input, scope) {
       doc.normalizedBoth = `${doc.normalized}\n${normalizeAssetText(facetTextFor(asset, companion))}`;
     }
     const text = input.searchType === 'both' ? doc.normalizedBoth : doc.normalized;
-    if (f.includeTerms.some(term => !text.includes(normalizeAssetText(term))) || f.excludeTerms.some(term => text.includes(normalizeAssetText(term)))) return false;
+    if (f.includeTerms.some(term => !text.includes(term)) || f.excludeTerms.some(term => text.includes(term))) return false;
   }
   return true;
 }
@@ -344,20 +340,15 @@ function deduplicateEvidence(ranked) {
   const seen = new Set(); return ranked.filter(item => { const key = evidenceKey(item); if (seen.has(key)) return false; seen.add(key); return true; });
 }
 function diversify(ranked) {
-  const pool = deduplicate(ranked).slice(0, 600).map(item => ({ ...item, group: senseGroup(item.doc.asset) })), selected = [], categoryCounts = new Map();
-  if (new Set(pool.map(item => item.group)).size <= 1) return pool.slice(0, 100);
-  // Equivalent senses/categories should remain visible rather than sorting all creature IDs first.
-  while (pool.length && selected.length < 100) {
-    let best = 0, bestScore = -Infinity;
-    for (let i = 0; i < pool.length; i++) {
-      const group = pool[i].group;
-      const adjusted = pool[i].score / (1 + (categoryCounts.get(group) || 0) * 0.12);
-      if (adjusted > bestScore) { best = i; bestScore = adjusted; }
-    }
-    const [item] = pool.splice(best, 1), group = item.group;
-    categoryCounts.set(group, (categoryCounts.get(group) || 0) + 1); selected.push(item);
-  }
-  return selected;
+  // Within a group, each pick preserves score order. Compute its penalty once
+  // and merge all groups with a stable sort, including the full pagination tail.
+  const counts = new Map();
+  return deduplicate(ranked).map(item => {
+    const group = senseGroup(item.doc.asset);
+    const prior = counts.get(group) || 0;
+    counts.set(group, prior + 1);
+    return { item, adjusted: item.score / (1 + prior * 0.12) };
+  }).sort((a, b) => b.adjusted - a.adjusted).map(({ item }) => item);
 }
 function senseGroup(asset) {
   const name = asset.titles?.['zh-CN'] || '';
@@ -400,7 +391,7 @@ async function hybridRank(state, keyword, input, scope, env) {
     }
     vectors.sort((a, b) => b.score - a.score);
     const fused = new Map();
-    for (const list of [deduplicateEvidence(keyword), deduplicateEvidence(vectors)]) list.slice(0, 200).forEach((item, index) => {
+    for (const list of [deduplicateEvidence(keyword), deduplicateEvidence(vectors)]) list.forEach((item, index) => {
       const key = evidenceKey(item), previous = fused.get(key);
       const addition = 1 / (60 + index + 1);
       if (previous) {
@@ -439,15 +430,14 @@ function candidateFor(item, locale, queryTerms) {
   const uses = localValue(audioMatch ? asset.audio?.suggestedUses : asset.suggestedUses, locale, []).value
     .map((value, index) => { const text = normalizeAssetText(value); return { value, index, score: queryTerms.filter(term => text.includes(term)).length }; })
     .sort((a, b) => b.score - a.score || a.index - b.index).map(item => item.value);
-  const observed = clip(desc.value || full.value, 220);
-  const suggestedUses = uses.slice(0, 3).map(value => clip(value, 200));
+  const observed = desc.value || full.value;
   return { resourceId: asset.resourceId, title: localValue(asset.titles, locale, `${asset.kind} ${asset.id}`).value, kind: asset.kind,
     // Audio-projected descriptions must stay auditory even for a use-only hit;
     // older clients copy this field into audioDescription.
-    description: suggestion && !audioMatch ? clip(uses.join('；'), 220) : observed, descriptionLocale: suggestion && !audioMatch ? localValue(asset.suggestedUses, locale, []).locale : desc.locale || full.locale,
-    keywords: keywords.slice(0, 6).map(value => clip(value, 80)), suggestedUses,
+    description: suggestion && !audioMatch ? uses.join('；') : observed, descriptionLocale: suggestion && !audioMatch ? localValue(asset.suggestedUses, locale, []).locale : desc.locale || full.locale,
+    keywords, suggestedUses: uses,
     ...(asset.duration != null ? { duration: asset.duration } : {}), hasAudio: asset.hasAudio === true, href: hrefFor(asset),
-    matchType: suggestion ? 'suggestion' : 'feature', ...(audioMatch ? { audioMatch: true, audioDescription: observed, audioSuggestedUses: suggestedUses } : {}) };
+    matchType: suggestion ? 'suggestion' : 'feature', ...(audioMatch ? { audioMatch: true, audioDescription: observed, audioSuggestedUses: uses } : {}) };
 }
 function musicDescriptionsMissing(state) {
   let hasMusic = false;
@@ -480,17 +470,22 @@ export async function searchAssets(raw, env = {}) {
   if (input.cursor) {
     const parsed = decodeCursor(input.cursor);
     if (!isObject(parsed) || typeof parsed.v !== 'string' || !parsed.v || typeof parsed.h !== 'string'
-      || !/^[a-f0-9]{64}$/.test(parsed.h) || !Number.isInteger(parsed.o) || parsed.o < 1 || parsed.o >= 100) fail('INVALID_CURSOR', 'Invalid cursor');
+      || !/^[a-f0-9]{64}$/.test(parsed.h) || !Number.isSafeInteger(parsed.o) || parsed.o < 1) fail('INVALID_CURSOR', 'Invalid cursor');
     if (parsed.v !== state.catalog.indexVersion) fail('CATALOG_VERSION_MISMATCH', 'Asset catalog has updated; search again', 409);
     if (parsed.h !== hash) fail('INVALID_CURSOR', 'Cursor does not belong to this search');
     offset = parsed.o;
   }
   let retrieval = state.resultsCache.get(hash);
   if (!retrieval || retrieval.expires <= Date.now()) {
+    // Hash the ordered IDs first. Sets would serialize to the same empty object.
+    input.excluded = new Set(input.excludeIds);
+    input.filters.includeTerms = input.filters.includeTerms.map(normalizeAssetText);
+    input.filters.excludeTerms = input.filters.excludeTerms.map(normalizeAssetText);
     retrieval = { ...await hybridRank(state, rankKeyword(state, input, scope), input, scope, env), expires: Date.now() + 120_000 };
     if (state.resultsCache.size >= 50) state.resultsCache.delete(state.resultsCache.keys().next().value);
     state.resultsCache.set(hash, retrieval);
   }
+  if (offset && offset >= retrieval.ranked.length) fail('INVALID_CURSOR', 'Invalid cursor');
   const end = Math.min(offset + input.limit, retrieval.ranked.length), terms = tokenize(queryFor(input), true);
   return { indexVersion: state.catalog.indexVersion, mode: retrieval.mode, effectiveScope: scope, matchOn: input.matchOn, total: retrieval.ranked.length,
     candidates: retrieval.ranked.slice(offset, end).map(item => candidateFor(item, input.locale, terms)),

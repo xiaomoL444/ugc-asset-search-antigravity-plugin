@@ -30,6 +30,8 @@
 agy plugin install https://github.com/xiaomoL444/ugc-asset-search-antigravity-plugin
 ```
 
+更新时可以重新执行这条命令，从 GitHub 拉取当前版本。用 `agy plugin list --json` 核对插件版本和启用状态。插件更新与素材目录同步各自独立。
+
 ### 方式 3：手动下载放置
 1. 下载本仓库（或 Releases 中的压缩包），将文件夹放到 Antigravity 插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\ugc-asset-search\`
@@ -46,6 +48,9 @@ agy plugin install https://github.com/xiaomoL444/ugc-asset-search-antigravity-pl
 - 「找一些带火焰爆炸声的战斗特效」
 - 「推荐几首适合主城日常的轻松背景音乐」
 - 连续追问：「再来几个」「换一批」「要更短促一点的」「只要独立音效不要特效音轨」
+- 「现在不同步资产，能查到 7.3 的素材吗？」每次重新检查本机目录，保持离线。
+
+默认每轮推荐 15 个不同素材，可以指定数量。多个方案可分次检索，最终推荐在一次卡片调用中合并展示。
 
 ---
 
@@ -53,8 +58,9 @@ agy plugin install https://github.com/xiaomoL444/ugc-asset-search-antigravity-pl
 
 | 工具名 | 用途 |
 | :--- | :--- |
+| `get_asset_cache_status` | 只读检查本地目录，传 `giVersion` 可核对指定版本的数量 |
 | `prepare_catalog` | 检查或同步云端目录与检索指引，返回系统语言及资产统计 |
-| `search_assets` | 按特征词、用途、名称或 ID 检索（支持 `queries` 批量最多 8 条） |
+| `search_assets` | 按特征词、用途、名称或 ID 检索（支持 `queries` 批量查询） |
 | `get_asset_details` | 获取指定素材 ID 的完整本地化元数据与预览链接 |
-| `show_asset_cards` | 在对话中渲染内联试听/预览卡片（支持原地展开全部与切换分页） |
+| `show_asset_cards` | 接收去重后的完整列表与 `totalSelected`，在对话中一次展示可展开、可分页的试听和预览卡片 |
 | `show_audio_50419` | 单条音效 `sound:50419` 播放自测 |

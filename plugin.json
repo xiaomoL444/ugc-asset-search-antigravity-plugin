@@ -1,8 +1,8 @@
 {
   "name": "ugc-asset-search",
   "displayName": "千星奇域素材搜索",
-  "version": "0.4.0",
-  "description": "千星奇域音效、特效与背景音乐的一体化本地检索与内联试听插件（自动同步云端目录并在聊天栏直接展示可试听卡片）。",
+  "version": "0.4.1",
+  "description": "搜索千星奇域音效、特效和背景音乐，检查本机缓存与版本，支持离线检索、多组素材合并展示和对话内试听。",
   "author": {
     "name": "xiaomoL444",
     "url": "https://github.com/xiaomoL444"

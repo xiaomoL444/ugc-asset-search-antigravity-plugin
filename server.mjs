@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { getCardItems, getDetails, prepareCatalog, searchCatalog } from './catalog-service.mjs';
+import { getAssetCacheStatus, getCardItems, getDetails, prepareCatalog, searchCatalog } from './catalog-service.mjs';
 
 const { version } = JSON.parse(await readFile(new URL('plugin.json', import.meta.url), 'utf8'));
 const mimeType = 'text/html;profile=mcp-app';
@@ -45,7 +45,7 @@ const singleQueryProperties = {
   scope: { enum: ['all', 'sound', 'effect', 'bgm'], description: 'Asset category scope.' },
   matchOn: { enum: ['any', 'audio', 'visual'], description: 'Evidence source: audio for sound/BGM or effect audio tracks, visual for effects.' },
   includeEffectAudio: { type: 'boolean', description: 'When scope is sound, whether to include effects with audio tracks. Default false.' },
-  searchType: { enum: ['both', 'feature', 'name'], description: 'Use feature for acoustic/visual traits, both for gameplay use + features, name for exact title matching.' },
+  searchType: { enum: ['both', 'feature', 'suggestion'], description: 'Use feature for acoustic/visual traits, suggestion for uses or both for all evidence. Enter a name or ID directly in query.' },
   filters: {
     type: 'object',
     additionalProperties: false,
@@ -58,14 +58,24 @@ const singleQueryProperties = {
   },
   excludeIds: { type: 'array', items: { type: 'string', pattern: assetIdPattern } },
   cursor: { type: 'string' },
-  limit: { type: 'integer', minimum: 1, maximum: 50 },
+  limit: { type: 'integer', minimum: 1 },
   locale: { enum: locales },
 };
+
+const statusTool = readOnlyTool({
+  name: 'get_asset_cache_status',
+  title: '检查千星奇域本机素材缓存',
+  description: 'Always call again this turn to check current cache state, catalog version or offline availability. Pass giVersion for game-version questions. Reads only the on-disk catalog and probes one ID. Never syncs or opens cards. 询问现在不同步能否查到某版本的素材时，每轮重新检查。',
+  inputSchema: {
+    type: 'object', additionalProperties: false,
+    properties: { giVersion: { type: 'string', pattern: '^\\d+(?:\\.\\d+)+$', description: 'Exact game version such as 7.3' } },
+  },
+});
 
 const prepareTool = readOnlyTool({
   name: 'prepare_catalog',
   title: '准备千星奇域素材目录',
-  description: 'Check or sync the local Miliastra Wonderland asset catalog and return system locale, asset counts, and searchGuidance rules. Call this first on a new asset search.',
+  description: 'Prepare locale and guidance for new recommendations. Checks OSS by default. For current cache, local versions or offline availability call get_asset_cache_status first. Set offline=true if synchronization is prohibited.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -79,7 +89,7 @@ const prepareTool = readOnlyTool({
 const searchTool = readOnlyTool({
   name: 'search_assets',
   title: '检索千星奇域素材',
-  description: 'Search the local Miliastra Wonderland catalog by sound, visual features, gameplay use, name, or ID. Supports either a single query or a batch of up to 8 queries via queries[].',
+  description: 'Search Miliastra assets by sound, visual features, use, name or ID. Supports queries[] and multiple calls. Use offline=true after preparing or when sync is prohibited. Select 15 distinct assets across the turn unless asked otherwise. Show all final selections together via show_asset_cards.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
@@ -89,8 +99,7 @@ const searchTool = readOnlyTool({
       queries: {
         type: 'array',
         minItems: 1,
-        maxItems: 8,
-        description: 'Batch 1 to 8 parallel queries with different keyword angles.',
+        description: 'Batch multiple queries with different keyword angles.',
         items: {
           type: 'object',
           additionalProperties: false,
@@ -104,13 +113,13 @@ const searchTool = readOnlyTool({
 const detailsTool = readOnlyTool({
   name: 'get_asset_details',
   title: '读取千星奇域素材详情',
-  description: 'Fetch full localized metadata and preview links for 1 to 20 candidate resource IDs returned by search_assets.',
+  description: 'Fetch full localized metadata and preview links for candidate resource IDs returned by search_assets.',
   inputSchema: {
     type: 'object',
     required: ['ids'],
     additionalProperties: false,
     properties: {
-      ids: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'string', pattern: assetIdPattern } },
+      ids: { type: 'array', minItems: 1, items: { type: 'string', pattern: assetIdPattern } },
       locale: { enum: locales },
     },
   },
@@ -119,17 +128,18 @@ const detailsTool = readOnlyTool({
 const resultsTool = inlineTool(resultsUri, {
   name: 'show_asset_cards',
   title: '展示千星奇域素材卡片',
-  description: 'Render ordered asset results from search_assets as inline sound, effect and BGM preview cards. Supply actual resource IDs found in this session.',
+  description: 'Call exactly once per user turn after all searches and checks. Merge all chosen sounds, effects and BGM across all groups and pages into one flat array in recommendation order. Deduplicate by full resource ID. Never use cards to check candidates or call separately per group.',
   inputSchema: {
-    type: 'object', required: ['assets'], additionalProperties: false,
+    type: 'object', required: ['totalSelected', 'assets'], additionalProperties: false,
     properties: {
+      totalSelected: { type: 'integer', minimum: 1, description: 'Total number of distinct IDs across the complete selection for this turn.' },
       assets: {
-        type: 'array', minItems: 1, maxItems: 50,
+        type: 'array', minItems: 1,
         items: {
           type: 'object', required: ['id'], additionalProperties: false,
           properties: {
             id: { type: 'string', pattern: assetIdPattern },
-            reason: { type: 'string', maxLength: 300 },
+            reason: { type: 'string' },
             matchType: { enum: ['feature', 'suggestion'] },
             audioMatch: { type: 'boolean' },
           },
@@ -157,15 +167,21 @@ const sampleTool = inlineTool(resultsUri, {
 
 function validateCardsInput(input) {
   const assets = input?.assets;
-  if (!Array.isArray(assets) || !assets.length || assets.length > 50
+  if (!Array.isArray(assets) || !assets.length
     || assets.some(item => typeof item?.id !== 'string' || !assetId.test(item.id))
     || (input.locale !== undefined && !locales.includes(input.locale))) {
-    throw { code: -32602, message: 'Expected one to fifty valid resource IDs and a supported locale' };
+    throw { code: -32602, message: 'Expected at least one valid resource ID and a supported locale' };
+  }
+  const unique = new Map();
+  for (const item of assets) if (!unique.has(item.id)) unique.set(item.id, item);
+  // Older sessions may still have the 0.4.0 schema without totalSelected.
+  if (Object.hasOwn(input, 'totalSelected') && input.totalSelected !== unique.size) {
+    throw { code: -32602, message: 'Incomplete card selection. Submit all groups in one call. totalSelected must equal the number of distinct IDs.' };
   }
   return {
-    assets: assets.map(({ id, reason, matchType, audioMatch }) => ({
+    assets: Array.from(unique.values(), ({ id, reason, matchType, audioMatch }) => ({
       id,
-      reason: typeof reason === 'string' ? reason.slice(0, 300) : undefined,
+      reason: typeof reason === 'string' ? reason : undefined,
       matchType: matchType === 'suggestion' ? matchType : undefined,
       audioMatch: audioMatch === true,
     })),
@@ -202,12 +218,13 @@ async function responseFor(method, params) {
         protocolVersion: supported.includes(params.protocolVersion) ? params.protocolVersion : '2025-11-25',
         capabilities: { tools: {}, resources: {} },
         serverInfo: { name: 'ugc-asset-search', version },
+        instructions: 'Check current Miliastra cache and version availability afresh with get_asset_cache_status. Never sync when asked to stay offline. For recommendations, combine all final IDs in one show_asset_cards call.',
       };
     }
     case 'ping':
       return {};
     case 'tools/list':
-      return { tools: [prepareTool, searchTool, detailsTool, resultsTool, sampleTool] };
+      return { tools: [prepareTool, searchTool, detailsTool, resultsTool, sampleTool, statusTool] };
     case 'resources/list':
       return { resources: [
         { uri: resultsUri, name: 'asset-results', mimeType },
@@ -218,6 +235,10 @@ async function responseFor(method, params) {
     case 'resources/read':
       return readResource(params.uri);
     case 'tools/call': {
+      if (params.name === statusTool.name) {
+        const data = await getAssetCacheStatus(params.arguments ?? {});
+        return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
+      }
       if (params.name === prepareTool.name) {
         const data = await prepareCatalog(params.arguments ?? {});
         return {
@@ -234,8 +255,8 @@ async function responseFor(method, params) {
       }
       if (params.name === detailsTool.name) {
         const args = params.arguments ?? {};
-        if (!Array.isArray(args.ids) || !args.ids.length || args.ids.length > 20) {
-          throw { code: -32602, message: 'Expected 1 to 20 valid resource IDs' };
+        if (!Array.isArray(args.ids) || !args.ids.length) {
+          throw { code: -32602, message: 'Expected at least one valid resource ID' };
         }
         const data = await getDetails(args);
         return {

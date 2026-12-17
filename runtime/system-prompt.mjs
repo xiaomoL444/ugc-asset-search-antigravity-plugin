@@ -22,8 +22,8 @@ function validText(value) {
   return value.trim();
 }
 /** Undo Markdown's identifier escaping, then resolve the host's bounded result count. */
-export function renderSystemPrompt(source, resultLimit = 10, mode = "agent") {
-  if (!Number.isInteger(resultLimit) || resultLimit < 1 || resultLimit > 50) throw new SystemPromptError();
+export function renderSystemPrompt(source, resultLimit = 15, mode = "agent") {
+  if (!Number.isSafeInteger(resultLimit) || resultLimit < 1) throw new SystemPromptError();
   const content = validText(source).replace(/\\([_\[\]])/g, "$1").replace(/\bRESULT_LIMIT\b/g, String(resultLimit));
   const protocol = mode === "agent"
     ? "本轮运行协议：可使用提供的只读工具，最多 3 轮模型调用、4 次工具调用。完成后返回 JSON 对象 answer、matches；matches 每项含 resourceId、reason、matchType。"
